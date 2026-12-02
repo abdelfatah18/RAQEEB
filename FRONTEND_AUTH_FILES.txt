@@ -1,0 +1,8 @@
+﻿D:\Projects\projects_chat\projects\ai_crm_saas\ai_crm_saas\frontend\src\App.css
+D:\Projects\projects_chat\projects\ai_crm_saas\ai_crm_saas\frontend\src\App.jsx
+D:\Projects\projects_chat\projects\ai_crm_saas\ai_crm_saas\frontend\src\main.jsx
+D:\Projects\projects_chat\projects\ai_crm_saas\ai_crm_saas\frontend\src\api\auth.js
+D:\Projects\projects_chat\projects\ai_crm_saas\ai_crm_saas\frontend\src\api\axios.js
+D:\Projects\projects_chat\projects\ai_crm_saas\ai_crm_saas\frontend\src\components\AuthShell.jsx
+D:\Projects\projects_chat\projects\ai_crm_saas\ai_crm_saas\frontend\src\context\AuthContext.jsx
+D:\Projects\projects_chat\projects\ai_crm_saas\ai_crm_saas\frontend\src\pages\Login.jsx

@@ -1,0 +1,456 @@
+﻿
+
+========== users\google.py ==========
+
+from django.conf import settings
+
+
+def verify_google_credential(credential):
+    """Verify a Google Identity Services ID token (signature, audience, expiry). Returns its claims."""
+    from google.auth.transport import requests as g_requests
+    from google.oauth2 import id_token
+
+    info = id_token.verify_oauth2_token(credential, g_requests.Request(), settings.GOOGLE_CLIENT_ID)
+    if info.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+        raise ValueError("wrong issuer")
+    if not info.get("email") or not info.get("email_verified"):
+        raise ValueError("Google email is not verified")
+    return info
+
+
+
+========== users\views.py ==========
+
+import re
+
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.cache import cache
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from rest_framework import viewsets
+from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.generics import CreateAPIView, RetrieveUpdateAPIView
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.views import TokenObtainPairView
+
+from . import google
+from .mailing import send_reset_email, send_verification_email
+from .models import Organization
+from .tokens import reset_token, user_from_uid, verify_token
+
+from .permissions import IsOrgAdmin
+from .serializers import (
+    OrganizationSerializer,
+    RegisterSerializer,
+    TeamMemberSerializer,
+    UserSerializer,
+)
+
+
+User = get_user_model()
+GENERIC_OK = {"detail": "If that address is registered, we sent it an email."}
+COOLDOWN_SECONDS = 60
+
+
+def _cooldown(kind, email):
+    """One email per address per minute, so nobody can use us to mail-bomb a victim."""
+    key = f"mailcool:{kind}:{email.lower()}"
+    if cache.get(key):
+        return True
+    cache.set(key, 1, COOLDOWN_SECONDS)
+    return False
+
+
+class RegisterView(CreateAPIView):
+    serializer_class = RegisterSerializer
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "register"
+
+    def perform_create(self, serializer):
+        user = serializer.save()
+        send_verification_email(user)
+
+
+class LoginSerializer(TokenObtainPairSerializer):
+    def validate(self, attrs):
+        data = super().validate(attrs)  # wrong password / inactive account -> 401
+        if not self.user.email_verified:
+            raise AuthenticationFailed(
+                {"detail": "Please confirm your email first. Check your inbox.", "code": "email_not_verified"}
+            )
+        return data
+
+
+class LoginView(TokenObtainPairView):
+    serializer_class = LoginSerializer
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "login"
+
+
+class VerifyEmailView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "email"
+
+    def post(self, request):
+        user = user_from_uid(str(request.data.get("uid", "")))
+        if user is None or not verify_token.check_token(user, str(request.data.get("token", ""))):
+            return Response({"detail": "This link is invalid or expired.", "code": "invalid_token"}, status=400)
+        user.email_verified = True
+        user.save(update_fields=["email_verified"])
+        return Response({"detail": "Email confirmed."})
+
+
+class ResendVerificationView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "email"
+
+    def post(self, request):
+        email = str(request.data.get("email", "")).strip()
+        if email and not _cooldown("verify", email):
+            user = User.objects.filter(email__iexact=email, is_active=True, email_verified=False).first()
+            if user:
+                send_verification_email(user)
+        return Response(GENERIC_OK)  # same answer whether or not the address exists
+
+
+class ForgotPasswordView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "email"
+
+    def post(self, request):
+        email = str(request.data.get("email", "")).strip()
+        if email and not _cooldown("reset", email):
+            user = User.objects.filter(email__iexact=email, is_active=True).first()
+            if user:
+                send_reset_email(user)
+        return Response(GENERIC_OK)
+
+
+class ResetPasswordView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "email"
+
+    def post(self, request):
+        user = user_from_uid(str(request.data.get("uid", "")))
+        if user is None or not reset_token.check_token(user, str(request.data.get("token", ""))):
+            return Response({"detail": "This link is invalid or expired.", "code": "invalid_token"}, status=400)
+        password = str(request.data.get("password", ""))
+        try:
+            validate_password(password, user)
+        except DjangoValidationError as e:
+            return Response({"detail": " ".join(e.messages)}, status=400)
+        user.set_password(password)
+        user.email_verified = True  # they just proved they control the inbox
+        user.save()
+        return Response({"detail": "Password changed. You can log in now."})
+
+
+def _unique_username(email):
+    base = (re.sub(r"[^a-z0-9._-]", "", email.split("@")[0].lower()) or "user")[:30]
+    name, n = base, 1
+    while User.objects.filter(username=name).exists():
+        n += 1
+        name = f"{base}{n}"
+    return name
+
+
+class GoogleLoginView(APIView):
+    """Sign in / sign up with a Google ID token. Google has already verified the email address."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "login"
+
+    def post(self, request):
+        if not settings.GOOGLE_CLIENT_ID:
+            return Response({"detail": "Google sign-in is not configured.", "code": "google_unavailable"}, status=503)
+        try:
+            info = google.verify_google_credential(str(request.data.get("credential", "")))
+        except Exception:  # bad signature / wrong audience / expired / unverified email
+            return Response({"detail": "Invalid Google sign-in."}, status=401)
+
+        email = info["email"].strip().lower()
+        created = False
+        with transaction.atomic():
+            user = User.objects.select_for_update().filter(email__iexact=email).first()
+            if user is None:
+                org_name = str(request.data.get("organization_name", "")).strip()[:255] or (
+                    f"{info.get('given_name') or email.split('@')[0]} Workspace"
+                )
+                lang = "en" if request.data.get("language") == "en" else "ar"
+                user = User(
+                    username=_unique_username(email), email=email, role="admin", language=lang,
+                    first_name=(info.get("given_name") or "")[:150], last_name=(info.get("family_name") or "")[:150],
+                    organization=Organization.objects.create(name=org_name), email_verified=True,
+                )
+                user.set_unusable_password()
+                user.save()
+                created = True
+            else:
+                if not user.is_active:
+                    return Response({"detail": "This account is disabled."}, status=403)
+                if not user.email_verified:
+                    # Someone may have pre-registered this address with a password they chose.
+                    # The real owner just proved the address via Google, so cut that password off.
+                    user.set_unusable_password()
+                    user.email_verified = True
+                    user.save()
+        refresh = RefreshToken.for_user(user)
+        return Response({"access": str(refresh.access_token), "refresh": str(refresh), "created": created})
+
+
+class MeView(RetrieveUpdateAPIView):
+    serializer_class = UserSerializer
+
+    def get_object(self):
+        return self.request.user
+
+
+class OrganizationView(RetrieveUpdateAPIView):
+    serializer_class = OrganizationSerializer
+
+    def get_permissions(self):
+        return [IsOrgAdmin()] if self.request.method != "GET" else super().get_permissions()
+
+    def get_object(self):
+        return self.request.user.organization
+
+
+class TeamViewSet(viewsets.ModelViewSet):
+    """Admin-only team management, scoped to the caller's organization."""
+
+    serializer_class = TeamMemberSerializer
+    permission_classes = [IsOrgAdmin]
+    search_fields = ["username", "email", "first_name", "last_name"]
+
+    def get_queryset(self):
+        return self.request.user.organization.members.order_by("id")
+
+    def perform_create(self, serializer):
+        from billing.limits import enforce_limit
+
+        enforce_limit(self.request.user.organization, "users")
+        user = serializer.save()
+        send_verification_email(user, invited_by=self.request.user)
+
+    def perform_destroy(self, instance):
+        # deactivate instead of deleting so the history of leads/deals stays intact
+        instance.is_active = False
+        instance.save(update_fields=["is_active"])
+
+
+
+========== users\serializers.py ==========
+
+from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.db import transaction
+from rest_framework import serializers
+
+from .models import Organization
+
+User = get_user_model()
+
+
+class RegisterSerializer(serializers.ModelSerializer):
+    """Sign-up creates a new organization and makes the user its admin."""
+
+    password = serializers.CharField(write_only=True, validators=[validate_password])
+    organization_name = serializers.CharField(write_only=True, max_length=255)
+
+    class Meta:
+        model = User
+        fields = ("username", "email", "password", "organization_name", "language")
+        extra_kwargs = {"language": {"required": False}}
+
+    @transaction.atomic
+    def create(self, validated_data):
+        org = Organization.objects.create(name=validated_data.pop("organization_name"))
+        return User.objects.create_user(
+            organization=org, role="admin", **validated_data
+        )
+
+
+class OrganizationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Organization
+        fields = ("id", "name", "slug", "plan")
+        read_only_fields = ("slug", "plan")
+
+
+class UserSerializer(serializers.ModelSerializer):
+    organization = OrganizationSerializer(read_only=True)
+
+    class Meta:
+        model = User
+        fields = (
+            "id", "username", "email", "first_name", "last_name", "role", "organization",
+            "email_verified", "language", "email_notifications",
+        )
+        read_only_fields = ("email", "role", "organization", "email_verified")
+
+
+class TeamMemberSerializer(serializers.ModelSerializer):
+    """Admin adds a teammate to their own organization."""
+
+    password = serializers.CharField(write_only=True, validators=[validate_password])
+
+    class Meta:
+        model = User
+        fields = ("id", "username", "email", "first_name", "last_name", "role", "password", "is_active")
+        read_only_fields = ("id",)
+
+    def create(self, validated_data):
+        return User.objects.create_user(
+            organization=self.context["request"].user.organization, **validated_data
+        )
+
+    def update(self, instance, validated_data):
+        pw = validated_data.pop("password", None)
+        for k, v in validated_data.items():
+            setattr(instance, k, v)
+        if pw:
+            instance.set_password(pw)
+        instance.save()
+        return instance
+
+
+
+========== users\urls.py ==========
+
+from django.urls import path
+from rest_framework.routers import DefaultRouter
+
+from .views import (
+    ForgotPasswordView, GoogleLoginView, MeView, OrganizationView, RegisterView,
+    ResendVerificationView, ResetPasswordView, TeamViewSet, VerifyEmailView,
+)
+
+router = DefaultRouter()
+router.register("team", TeamViewSet, basename="team")
+
+urlpatterns = [
+    path("register/", RegisterView.as_view()),
+    path("verify-email/", VerifyEmailView.as_view()),
+    path("resend-verification/", ResendVerificationView.as_view()),
+    path("forgot-password/", ForgotPasswordView.as_view()),
+    path("reset-password/", ResetPasswordView.as_view()),
+    path("google/", GoogleLoginView.as_view()),
+    path("me/", MeView.as_view()),
+    path("organization/", OrganizationView.as_view()),
+] + router.urls
+
+
+
+========== users\models.py ==========
+
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+from django.utils.text import slugify
+
+
+class Organization(models.Model):
+    """The tenant. Every record in the CRM belongs to exactly one organization."""
+
+    PLAN_CHOICES = [("free", "Free"), ("pro", "Pro"), ("business", "Business")]
+
+    name = models.CharField(max_length=255)
+    slug = models.SlugField(max_length=255, unique=True)
+    plan = models.CharField(max_length=20, choices=PLAN_CHOICES, default="free")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def save(self, *args, **kwargs):
+        if not self.slug:
+            base = slugify(self.name) or "org"
+            slug, n = base, 1
+            while Organization.objects.filter(slug=slug).exists():
+                n += 1
+                slug = f"{base}-{n}"
+            self.slug = slug
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
+class User(AbstractUser):
+    ROLE_CHOICES = [("admin", "Admin"), ("manager", "Manager"), ("agent", "Agent")]
+
+    email = models.EmailField(unique=True)
+    LANG_CHOICES = [("ar", "Ø§Ù„Ø¹Ø±Ø¨ÙŠØ©"), ("en", "English")]
+
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default="agent")
+    email_verified = models.BooleanField(default=False)
+    language = models.CharField(max_length=2, choices=LANG_CHOICES, default="ar")
+    email_notifications = models.BooleanField(default=True)
+    organization = models.ForeignKey(
+        Organization, on_delete=models.CASCADE, related_name="members", null=True, blank=True
+    )
+
+    @property
+    def is_org_admin(self):
+        return self.role == "admin"
+
+    @property
+    def sees_all(self):
+        """Admins and managers see the whole organization; agents only their own records."""
+        return self.role in ("admin", "manager")
+
+    def __str__(self):
+        return self.username
+
+
+
+========== core\urls.py ==========
+
+from django.contrib import admin
+from django.urls import include, path
+from rest_framework_simplejwt.views import TokenRefreshView
+
+from users.views import LoginView
+
+urlpatterns = [
+    path("admin/", admin.site.urls),
+    path("api/auth/", include("users.urls")),
+    path("api/leads/", include("leads.urls")),
+    path("api/", include("crm.urls")),
+    path("api/", include("dataio.urls")),
+    path("api/ai/", include("ai.urls")),
+    path("api/billing/", include("billing.urls")),
+    path("api/dashboard/", include("dashboard.urls")),
+    path("api/token/", LoginView.as_view()),
+    path("api/token/refresh/", TokenRefreshView.as_view()),
+]
+
+
+
+========== requirements.txt ==========
+
+Django>=5.2
+djangorestframework>=3.15
+djangorestframework-simplejwt>=5.3
+django-cors-headers>=4.4
+python-decouple>=3.8
+psycopg2-binary>=2.9
+requests>=2.32
+openpyxl>=3.1
+google-auth>=2.30
+
